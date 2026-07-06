@@ -1,0 +1,21 @@
+{
+  "name": "CETPulse 2027 - MHT-CET Prep Tracker",
+  "short_name": "CETPulse",
+  "description": "MHT-CET 2027 preparation tracker with 1-3-7-21 spaced repetition, mock tests, and phone detox locker.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0f19",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "/images/pwa-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/images/pwa-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
