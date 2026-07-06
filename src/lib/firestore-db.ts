@@ -1,600 +1,273 @@
 import { adminDb } from "@/lib/firebase-admin";
-import { db } from "@/db/index";
-import { users, studyLogs, revisionItems, mockTests, distractionLogs, syllabusProgress, customFlashcards, chapterNotes, plannerSessions } from "@/db/schema";
-import { eq, desc, asc, sql } from "drizzle-orm";
 
-let isFirestoreAvailable: boolean | null = null;
-
-async function checkFirestore(): Promise<boolean> {
-  if (!adminDb) return false;
-  if (isFirestoreAvailable !== null) return isFirestoreAvailable;
-
-  try {
-    // Quick test ping
-    await adminDb.collection("_health").doc("ping").get();
-    isFirestoreAvailable = true;
-    return true;
-  } catch (err: any) {
-    console.warn("Firestore not available (yet):", err.message || err);
-    isFirestoreAvailable = false;
-    return false;
-  }
+function requireDb() {
+  if (!adminDb) throw new Error("Firestore Admin is not configured. Check Firebase environment variables.");
+  return adminDb;
 }
 
-// -------------------------------------------------------------
+function normalizeDoc(doc: any) {
+  const data = doc.data() || {};
+  return { id: doc.id, ...data };
+}
+
+async function getUserDocs(collectionName: string, userId: string) {
+  const fs = requireDb();
+  const snap = await fs.collection(collectionName).where("userId", "==", userId).get();
+  return snap.docs.map(normalizeDoc);
+}
+
+async function deleteByUser(collectionName: string, userId: string) {
+  const fs = requireDb();
+  const snap = await fs.collection(collectionName).where("userId", "==", userId).get();
+  if (snap.empty) return;
+  const batch = fs.batch();
+  snap.docs.forEach((doc: any) => batch.delete(doc.ref));
+  await batch.commit();
+}
+
 // USERS
-// -------------------------------------------------------------
 export async function getAllUsersFromStore() {
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      const snap = await adminDb.collection("users").get();
-      if (!snap.empty) {
-        return snap.docs.map((doc: any) => ({ id: doc.id, ...doc.data() }));
-      }
-    } catch (e) {
-      console.error("Firestore error in getAllUsers:", e);
-    }
-  }
-  // Fallback to PostgreSQL
-  return await db.select().from(users).orderBy(desc(users.createdAt));
+  const snap = await requireDb().collection("users").get();
+  return snap.docs.map(normalizeDoc);
 }
 
 export async function getUserByIdFromStore(id: string) {
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      const doc = await adminDb.collection("users").doc(id).get();
-      if (doc.exists) {
-        return { id: doc.id, ...doc.data() };
-      }
-    } catch (e) {
-      console.error("Firestore error in getUserById:", e);
-    }
-  }
-  // Fallback to PostgreSQL
-  const res = await db.select().from(users).where(eq(users.id, id));
-  return res[0] || null;
+  const doc = await requireDb().collection("users").doc(id).get();
+  return doc.exists ? normalizeDoc(doc) : null;
 }
 
 export async function upsertUserInStore(userData: any) {
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("users").doc(userData.id).set(userData, { merge: true });
-    } catch (e) {
-      console.error("Firestore error in upsertUser:", e);
-    }
-  }
-  // Always keep PostgreSQL in sync
-  const existing = await db.select().from(users).where(eq(users.id, userData.id));
-  if (existing.length > 0) {
-    await db.update(users).set(userData).where(eq(users.id, userData.id));
-  } else {
-    await db.insert(users).values(userData);
-  }
+  await requireDb().collection("users").doc(String(userData.id)).set(userData, { merge: true });
   return userData;
 }
 
-// -------------------------------------------------------------
 // STUDY LOGS
-// -------------------------------------------------------------
 export async function getStudyLogsFromStore(userId: string) {
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      const snap = await adminDb
-        .collection("studyLogs")
-        .where("userId", "==", userId)
-        .get();
-      if (!snap.empty) {
-        const list = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-        return list.sort((a: any, b: any) => (b.date || "").localeCompare(a.date || ""));
-      }
-    } catch (e) {
-      console.error("Firestore error in getStudyLogs:", e);
-    }
-  }
-  return await db
-    .select()
-    .from(studyLogs)
-    .where(eq(studyLogs.userId, userId))
-    .orderBy(desc(studyLogs.date), desc(studyLogs.createdAt));
+  const rows = await getUserDocs("studyLogs", userId);
+  return rows.sort((a: any, b: any) => String(b.date || "").localeCompare(String(a.date || "")));
 }
 
 export async function addStudyLogToStore(data: any) {
-  const useFs = await checkFirestore();
-  
-  // Also save to Postgres for serial ID compatibility
-  const [inserted] = await db.insert(studyLogs).values(data).returning();
+  const fs = requireDb();
+  const ref = fs.collection("studyLogs").doc();
+  const inserted = { ...data, id: ref.id, createdAt: new Date() };
+  await ref.set(inserted);
 
-  // Increment total study hours
-  const hoursAdded = Number(data.durationMinutes) / 60;
-  await db
-    .update(users)
-    .set({ totalStudyHours: sql`${users.totalStudyHours} + ${hoursAdded}` })
-    .where(eq(users.id, data.userId));
-
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("studyLogs").doc(String(inserted.id)).set({
-        ...inserted,
-        id: String(inserted.id),
-      });
-      // Update user in Firestore
-      const userDoc = await adminDb.collection("users").doc(data.userId).get();
-      if (userDoc.exists) {
-        const curHours = userDoc.data()?.totalStudyHours || 0;
-        await adminDb.collection("users").doc(data.userId).update({
-          totalStudyHours: curHours + hoursAdded,
-        });
-      }
-    } catch (e) {
-      console.error("Firestore error in addStudyLog:", e);
-    }
+  const userRef = fs.collection("users").doc(data.userId);
+  const userSnap = await userRef.get();
+  if (userSnap.exists) {
+    const oldHours = Number(userSnap.data()?.totalStudyHours || 0);
+    await userRef.set({ totalStudyHours: oldHours + Number(data.durationMinutes || 0) / 60 }, { merge: true });
   }
-
   return inserted;
 }
 
-export async function updateStudyLogInStore(id: number, updateData: any) {
-  const existing = await db.select().from(studyLogs).where(eq(studyLogs.id, id));
-  if (!existing.length) {
-    throw new Error("Study log not found");
-  }
+export async function updateStudyLogInStore(id: number | string, updateData: any) {
+  const fs = requireDb();
+  const ref = fs.collection("studyLogs").doc(String(id));
+  const before = await ref.get();
+  const oldData = before.data() || {};
+  await ref.set(updateData, { merge: true });
+  const after = await ref.get();
 
-  const oldMinutes = existing[0].durationMinutes;
-  const newMinutes = updateData.durationMinutes !== undefined ? Number(updateData.durationMinutes) : oldMinutes;
-  const diffHours = (newMinutes - oldMinutes) / 60;
-
-  await db.update(studyLogs).set(updateData).where(eq(studyLogs.id, id));
-
-  if (diffHours !== 0) {
-    await db
-      .update(users)
-      .set({ totalStudyHours: sql`${users.totalStudyHours} + ${diffHours}` })
-      .where(eq(users.id, existing[0].userId));
-  }
-
-  const [updated] = await db.select().from(studyLogs).where(eq(studyLogs.id, id));
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("studyLogs").doc(String(id)).set({ ...updateData, id: String(id) }, { merge: true });
-    } catch (e) {
-      console.error("Firestore error in updateStudyLog:", e);
+  if (oldData.userId && updateData.durationMinutes !== undefined) {
+    const diff = (Number(updateData.durationMinutes) - Number(oldData.durationMinutes || 0)) / 60;
+    const userRef = fs.collection("users").doc(oldData.userId);
+    const userSnap = await userRef.get();
+    if (userSnap.exists) {
+      await userRef.set({ totalStudyHours: Math.max(0, Number(userSnap.data()?.totalStudyHours || 0) + diff) }, { merge: true });
     }
   }
-
-  return updated;
+  return normalizeDoc(after);
 }
 
-export async function deleteStudyLogFromStore(id: number, userId: string) {
-  const existing = await db.select().from(studyLogs).where(eq(studyLogs.id, id));
-  if (existing.length > 0) {
-    const hoursToRemove = existing[0].durationMinutes / 60;
-    await db.delete(studyLogs).where(eq(studyLogs.id, id));
-    await db
-      .update(users)
-      .set({ totalStudyHours: sql`GREATEST(0, ${users.totalStudyHours} - ${hoursToRemove})` })
-      .where(eq(users.id, userId));
-  }
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("studyLogs").doc(String(id)).delete();
-    } catch (e) {
-      console.error("Firestore error in deleteStudyLog:", e);
-    }
-  }
+export async function deleteStudyLogFromStore(id: number | string, userId?: string) {
+  await requireDb().collection("studyLogs").doc(String(id)).delete();
 }
 
-// -------------------------------------------------------------
-// SPACED REPETITION REVISION ITEMS
-// -------------------------------------------------------------
+// REVISIONS
 export async function getRevisionsFromStore(userId: string) {
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      const snap = await adminDb
-        .collection("revisionItems")
-        .where("userId", "==", userId)
-        .get();
-      if (!snap.empty) {
-        const list = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-        return list.sort((a: any, b: any) => (a.nextRevisionDate || "").localeCompare(b.nextRevisionDate || ""));
-      }
-    } catch (e) {
-      console.error("Firestore error in getRevisions:", e);
-    }
-  }
-  return await db
-    .select()
-    .from(revisionItems)
-    .where(eq(revisionItems.userId, userId))
-    .orderBy(revisionItems.nextRevisionDate);
+  const rows = await getUserDocs("revisionItems", userId);
+  return rows.sort((a: any, b: any) => String(a.nextRevisionDate || "").localeCompare(String(b.nextRevisionDate || "")));
 }
 
 export async function addRevisionItemToStore(data: any) {
-  const [inserted] = await db.insert(revisionItems).values(data).returning();
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("revisionItems").doc(String(inserted.id)).set({
-        ...inserted,
-        id: String(inserted.id),
-      });
-    } catch (e) {
-      console.error("Firestore error in addRevisionItem:", e);
-    }
-  }
+  const ref = requireDb().collection("revisionItems").doc();
+  const inserted = { ...data, id: ref.id, createdAt: new Date() };
+  await ref.set(inserted);
   return inserted;
 }
 
-export async function updateRevisionItemInStore(id: number, updateData: any) {
-  await db.update(revisionItems).set(updateData).where(eq(revisionItems.id, id));
-  const [updated] = await db.select().from(revisionItems).where(eq(revisionItems.id, id));
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("revisionItems").doc(String(id)).set(updateData, { merge: true });
-    } catch (e) {
-      console.error("Firestore error in updateRevisionItem:", e);
-    }
-  }
-  return updated;
+export async function updateRevisionItemInStore(id: number | string, updateData: any) {
+  const ref = requireDb().collection("revisionItems").doc(String(id));
+  await ref.set(updateData, { merge: true });
+  const doc = await ref.get();
+  return normalizeDoc(doc);
 }
 
-export async function deleteRevisionItemFromStore(id: number) {
-  await db.delete(revisionItems).where(eq(revisionItems.id, id));
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("revisionItems").doc(String(id)).delete();
-    } catch (e) {
-      console.error("Firestore error in deleteRevisionItem:", e);
-    }
-  }
+export async function deleteRevisionItemFromStore(id: number | string) {
+  await requireDb().collection("revisionItems").doc(String(id)).delete();
 }
 
-// -------------------------------------------------------------
 // MOCK TESTS
-// -------------------------------------------------------------
 export async function getMockTestsFromStore(userId: string) {
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      const snap = await adminDb
-        .collection("mockTests")
-        .where("userId", "==", userId)
-        .get();
-      if (!snap.empty) {
-        const list = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-        return list.sort((a: any, b: any) => (b.date || "").localeCompare(a.date || ""));
-      }
-    } catch (e) {
-      console.error("Firestore error in getMockTests:", e);
-    }
-  }
-  return await db
-    .select()
-    .from(mockTests)
-    .where(eq(mockTests.userId, userId))
-    .orderBy(desc(mockTests.date), desc(mockTests.createdAt));
+  const rows = await getUserDocs("mockTests", userId);
+  return rows.sort((a: any, b: any) => String(b.date || "").localeCompare(String(a.date || "")));
 }
 
 export async function addMockTestToStore(data: any) {
-  const [inserted] = await db.insert(mockTests).values(data).returning();
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("mockTests").doc(String(inserted.id)).set({
-        ...inserted,
-        id: String(inserted.id),
-      });
-    } catch (e) {
-      console.error("Firestore error in addMockTest:", e);
-    }
-  }
+  const ref = requireDb().collection("mockTests").doc();
+  const inserted = { ...data, id: ref.id, createdAt: new Date() };
+  await ref.set(inserted);
   return inserted;
 }
 
-export async function updateMockTestInStore(id: number, updateData: any) {
-  await db.update(mockTests).set(updateData).where(eq(mockTests.id, id));
-  const [updated] = await db.select().from(mockTests).where(eq(mockTests.id, id));
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("mockTests").doc(String(id)).set(updateData, { merge: true });
-    } catch (e) {
-      console.error("Firestore error in updateMockTest:", e);
-    }
-  }
-  return updated;
+export async function updateMockTestInStore(id: number | string, updateData: any) {
+  const ref = requireDb().collection("mockTests").doc(String(id));
+  await ref.set(updateData, { merge: true });
+  const doc = await ref.get();
+  return normalizeDoc(doc);
 }
 
-export async function deleteMockTestFromStore(id: number) {
-  await db.delete(mockTests).where(eq(mockTests.id, id));
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("mockTests").doc(String(id)).delete();
-    } catch (e) {
-      console.error("Firestore error in deleteMockTest:", e);
-    }
-  }
+export async function deleteMockTestFromStore(id: number | string) {
+  await requireDb().collection("mockTests").doc(String(id)).delete();
 }
 
-// -------------------------------------------------------------
-// PHONE DETOX & DISTRACTION LOGS
-// -------------------------------------------------------------
+// DISTRACTIONS
 export async function getDistractionLogsFromStore(userId: string) {
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      const snap = await adminDb
-        .collection("distractionLogs")
-        .where("userId", "==", userId)
-        .get();
-      if (!snap.empty) {
-        const list = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-        return list.sort((a: any, b: any) => (b.date || "").localeCompare(a.date || ""));
-      }
-    } catch (e) {
-      console.error("Firestore error in getDistractionLogs:", e);
-    }
-  }
-  return await db
-    .select()
-    .from(distractionLogs)
-    .where(eq(distractionLogs.userId, userId))
-    .orderBy(desc(distractionLogs.date), desc(distractionLogs.createdAt));
+  const rows = await getUserDocs("distractionLogs", userId);
+  return rows.sort((a: any, b: any) => String(b.date || "").localeCompare(String(a.date || "")));
 }
 
 export async function addDistractionLogToStore(data: any) {
-  const [inserted] = await db.insert(distractionLogs).values(data).returning();
+  const fs = requireDb();
+  const ref = fs.collection("distractionLogs").doc();
+  const inserted = { ...data, id: ref.id, createdAt: new Date() };
+  await ref.set(inserted);
 
-  if (data.status === "completed") {
-    const hours = Number(data.lockedDurationMinutes) / 60;
-    await db
-      .update(users)
-      .set({
-        distractionLockHoursTotal: sql`${users.distractionLockHoursTotal} + ${hours}`,
-        focusScore: sql`LEAST(100, ${users.focusScore} + 2)`,
-      })
-      .where(eq(users.id, data.userId));
-  } else {
-    await db
-      .update(users)
-      .set({
-        focusScore: sql`GREATEST(0, ${users.focusScore} - 3)`,
-      })
-      .where(eq(users.id, data.userId));
-  }
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("distractionLogs").doc(String(inserted.id)).set({
-        ...inserted,
-        id: String(inserted.id),
-      });
-    } catch (e) {
-      console.error("Firestore error in addDistractionLog:", e);
+  const userRef = fs.collection("users").doc(data.userId);
+  const userSnap = await userRef.get();
+  if (userSnap.exists) {
+    const current = userSnap.data() || {};
+    const patch: any = {};
+    if (data.status === "completed") {
+      patch.distractionLockHoursTotal = Number(current.distractionLockHoursTotal || 0) + Number(data.lockedDurationMinutes || 0) / 60;
+      patch.focusScore = Math.min(100, Number(current.focusScore || 0) + 2);
+    } else {
+      patch.focusScore = Math.max(0, Number(current.focusScore || 0) - 3);
     }
+    await userRef.set(patch, { merge: true });
   }
-
   return inserted;
 }
 
-export async function deleteDistractionLogFromStore(id: number) {
-  await db.delete(distractionLogs).where(eq(distractionLogs.id, id));
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("distractionLogs").doc(String(id)).delete();
-    } catch (e) {
-      console.error("Firestore error in deleteDistractionLog:", e);
-    }
-  }
+export async function deleteDistractionLogFromStore(id: number | string) {
+  await requireDb().collection("distractionLogs").doc(String(id)).delete();
 }
 
-// -------------------------------------------------------------
-// SYLLABUS PROGRESS
-// -------------------------------------------------------------
+// SYLLABUS
 export async function getSyllabusProgressFromStore(userId: string) {
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      const snap = await adminDb
-        .collection("syllabusProgress")
-        .where("userId", "==", userId)
-        .get();
-      if (!snap.empty) {
-        return snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-      }
-    } catch (e) {
-      console.error("Firestore error in getSyllabusProgress:", e);
-    }
-  }
-  return await db
-    .select()
-    .from(syllabusProgress)
-    .where(eq(syllabusProgress.userId, userId))
-    .orderBy(asc(syllabusProgress.subject), asc(syllabusProgress.id));
+  return await getUserDocs("syllabusProgress", userId);
 }
 
-export async function updateSyllabusProgressInStore(id: number, updateData: any) {
-  await db.update(syllabusProgress).set(updateData).where(eq(syllabusProgress.id, id));
-  const [updated] = await db.select().from(syllabusProgress).where(eq(syllabusProgress.id, id));
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("syllabusProgress").doc(String(id)).set(updateData, { merge: true });
-    } catch (e) {
-      console.error("Firestore error in updateSyllabusProgress:", e);
-    }
-  }
-  return updated;
+export async function updateSyllabusProgressInStore(id: number | string, updateData: any) {
+  const ref = requireDb().collection("syllabusProgress").doc(String(id));
+  await ref.set(updateData, { merge: true });
+  const doc = await ref.get();
+  return normalizeDoc(doc);
 }
 
-// -------------------------------------------------------------
-// CUSTOM FLASHCARDS (user-created)
-// -------------------------------------------------------------
+export async function addSyllabusProgressToStore(data: any) {
+  const ref = requireDb().collection("syllabusProgress").doc();
+  const inserted = { ...data, id: ref.id, createdAt: new Date() };
+  await ref.set(inserted);
+  return inserted;
+}
+
+export async function deleteSyllabusProgressFromStore(id: number | string) {
+  await requireDb().collection("syllabusProgress").doc(String(id)).delete();
+}
+
+// CUSTOM FLASHCARDS
 export async function getCustomFlashcardsFromStore(userId: string) {
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      const snap = await adminDb
-        .collection("customFlashcards")
-        .where("userId", "==", userId)
-        .get();
-      if (!snap.empty) {
-        const list = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-        return list.sort((a: any, b: any) => (b.createdAt?._seconds || 0) - (a.createdAt?._seconds || 0));
-      }
-    } catch (e) {
-      console.error("Firestore error in getCustomFlashcards:", e);
-    }
-  }
-  return await db
-    .select()
-    .from(customFlashcards)
-    .where(eq(customFlashcards.userId, userId))
-    .orderBy(desc(customFlashcards.createdAt));
+  const rows = await getUserDocs("customFlashcards", userId);
+  return rows.sort((a: any, b: any) => (b.createdAt?._seconds || 0) - (a.createdAt?._seconds || 0));
 }
 
 export async function addCustomFlashcardToStore(data: any) {
-  const [inserted] = await db.insert(customFlashcards).values(data).returning();
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("customFlashcards").doc(String(inserted.id)).set({
-        ...inserted,
-        id: String(inserted.id),
-      });
-    } catch (e) {
-      console.error("Firestore error in addCustomFlashcard:", e);
-    }
-  }
+  const ref = requireDb().collection("customFlashcards").doc();
+  const inserted = { ...data, id: ref.id, createdAt: new Date() };
+  await ref.set(inserted);
   return inserted;
 }
 
-export async function deleteCustomFlashcardFromStore(id: number) {
-  await db.delete(customFlashcards).where(eq(customFlashcards.id, id));
-
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      await adminDb.collection("customFlashcards").doc(String(id)).delete();
-    } catch (e) {
-      console.error("Firestore error in deleteCustomFlashcard:", e);
-    }
-  }
+export async function deleteCustomFlashcardFromStore(id: number | string) {
+  await requireDb().collection("customFlashcards").doc(String(id)).delete();
 }
 
-// -------------------------------------------------------------
-// CHAPTER NOTES (quick formula/note bank)
-// -------------------------------------------------------------
+// CHAPTER NOTES
 export async function getChapterNotesFromStore(userId: string) {
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      const snap = await adminDb.collection("chapterNotes").where("userId", "==", userId).get();
-      if (!snap.empty) {
-        return snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-      }
-    } catch (e) { console.error("Firestore error in getChapterNotes:", e); }
-  }
-  return db.select().from(chapterNotes).where(eq(chapterNotes.userId, userId)).orderBy(desc(chapterNotes.updatedAt));
+  const rows = await getUserDocs("chapterNotes", userId);
+  return rows.sort((a: any, b: any) => (b.updatedAt?._seconds || 0) - (a.updatedAt?._seconds || 0));
 }
 
 export async function addChapterNoteToStore(data: any) {
-  const [ins] = await db.insert(chapterNotes).values(data).returning();
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try { await adminDb.collection("chapterNotes").doc(String(ins.id)).set({ ...ins, id: String(ins.id) }); }
-    catch (e) { console.error(e); }
-  }
-  return ins;
+  const ref = requireDb().collection("chapterNotes").doc();
+  const inserted = { ...data, id: ref.id, createdAt: new Date(), updatedAt: new Date() };
+  await ref.set(inserted);
+  return inserted;
 }
 
-export async function updateChapterNoteInStore(id: number, data: any) {
-  await db.update(chapterNotes).set(data).where(eq(chapterNotes.id, id));
-  const [upd] = await db.select().from(chapterNotes).where(eq(chapterNotes.id, id));
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try { await adminDb.collection("chapterNotes").doc(String(id)).set(data, { merge: true }); }
-    catch (e) { console.error(e); }
-  }
-  return upd;
+export async function updateChapterNoteInStore(id: number | string, data: any) {
+  const ref = requireDb().collection("chapterNotes").doc(String(id));
+  await ref.set({ ...data, updatedAt: new Date() }, { merge: true });
+  const doc = await ref.get();
+  return normalizeDoc(doc);
 }
 
-export async function deleteChapterNoteFromStore(id: number) {
-  await db.delete(chapterNotes).where(eq(chapterNotes.id, id));
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try { await adminDb.collection("chapterNotes").doc(String(id)).delete(); }
-    catch (e) { console.error(e); }
-  }
+export async function deleteChapterNoteFromStore(id: number | string) {
+  await requireDb().collection("chapterNotes").doc(String(id)).delete();
 }
 
-// -------------------------------------------------------------
-// DAILY PLANNER SESSIONS
-// -------------------------------------------------------------
+// PLANNER
 export async function getPlannerSessionsFromStore(userId: string, date?: string) {
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try {
-      let q = adminDb.collection("plannerSessions").where("userId", "==", userId) as any;
-      if (date) q = q.where("date", "==", date);
-      const snap = await q.get();
-      if (!snap.empty) {
-        return snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-      }
-    } catch (e) { console.error(e); }
-  }
-  const rows = await db.select().from(plannerSessions).where(eq(plannerSessions.userId, userId)).orderBy(plannerSessions.date, plannerSessions.startTime);
-  return date ? rows.filter((r) => r.date === date) : rows;
+  let rows = await getUserDocs("plannerSessions", userId);
+  if (date) rows = rows.filter((r: any) => r.date === date);
+  return rows.sort((a: any, b: any) => String(a.date || "").localeCompare(String(b.date || "")) || String(a.startTime || "").localeCompare(String(b.startTime || "")));
 }
 
 export async function addPlannerSessionToStore(data: any) {
-  const [ins] = await db.insert(plannerSessions).values(data).returning();
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try { await adminDb.collection("plannerSessions").doc(String(ins.id)).set({ ...ins, id: String(ins.id) }); }
-    catch (e) { console.error(e); }
-  }
-  return ins;
+  const ref = requireDb().collection("plannerSessions").doc();
+  const inserted = { ...data, id: ref.id, createdAt: new Date() };
+  await ref.set(inserted);
+  return inserted;
 }
 
-export async function updatePlannerSessionInStore(id: number, data: any) {
-  await db.update(plannerSessions).set(data).where(eq(plannerSessions.id, id));
-  const [upd] = await db.select().from(plannerSessions).where(eq(plannerSessions.id, id));
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try { await adminDb.collection("plannerSessions").doc(String(id)).set(data, { merge: true }); }
-    catch (e) { console.error(e); }
-  }
-  return upd;
+export async function updatePlannerSessionInStore(id: number | string, data: any) {
+  const ref = requireDb().collection("plannerSessions").doc(String(id));
+  await ref.set(data, { merge: true });
+  const doc = await ref.get();
+  return normalizeDoc(doc);
 }
 
-export async function deletePlannerSessionFromStore(id: number) {
-  await db.delete(plannerSessions).where(eq(plannerSessions.id, id));
-  const useFs = await checkFirestore();
-  if (useFs && adminDb) {
-    try { await adminDb.collection("plannerSessions").doc(String(id)).delete(); }
-    catch (e) { console.error(e); }
-  }
+export async function deletePlannerSessionFromStore(id: number | string) {
+  await requireDb().collection("plannerSessions").doc(String(id)).delete();
+}
+
+export async function resetUserDataInStore(userId: string) {
+  await Promise.all([
+    deleteByUser("studyLogs", userId),
+    deleteByUser("revisionItems", userId),
+    deleteByUser("mockTests", userId),
+    deleteByUser("distractionLogs", userId),
+    deleteByUser("customFlashcards", userId),
+    deleteByUser("chapterNotes", userId),
+    deleteByUser("plannerSessions", userId),
+  ]);
+  await requireDb().collection("users").doc(userId).set({
+    currentStreak: 0,
+    totalStudyHours: 0,
+    focusScore: 0,
+    distractionLockHoursTotal: 0,
+  }, { merge: true });
 }

@@ -1,8 +1,5 @@
 import { NextResponse } from "next/server";
-import { getSyllabusProgressFromStore } from "@/lib/firestore-db";
-import { db } from "@/db/index";
-import { syllabusProgress } from "@/db/schema";
-import { eq, asc } from "drizzle-orm";
+import { getSyllabusProgressFromStore, addSyllabusProgressToStore } from "@/lib/firestore-db";
 
 const MASTER_SYLLABUS = [
   // Physics Class 12
@@ -74,7 +71,9 @@ export async function GET(req: Request) {
         pyqCount: 0,
         confidenceLevel: 1,
       }));
-      await db.insert(syllabusProgress).values(initialRows);
+      for (const row of initialRows) {
+        await addSyllabusProgressToStore(row);
+      }
       progress = await getSyllabusProgressFromStore(userId);
     }
 
